@@ -3,6 +3,15 @@
  * Novatek NT36xxx SPI Touchscreen Driver for Infinix Zero 5G 2023 (X6815C / MT6877)
  *
  * Implements Multi-Touch Protocol Type B for Novatek NT36xxx on SPI4.
+ * Universal cross-device hardening:
+ *  - Stock-safe 8 MHz SPI clock (honors DT spi-max-frequency capped at 8 MHz)
+ *  - Proper -EPROBE_DEFER propagation for GPIOs, pinctrl, and vtouch regulator
+ *  - True SRAM running-firmware verification (EVENT_MAP_RESET_COMPLETE + FWINFO)
+ *  - Generic Novatek ILM/DLM header parser for multi-batch vendor firmwares
+ *  - Userspace /vendor/firmware/ priority (novatek_ts_fw.bin -> _01.bin -> _mp.bin)
+ *    with non-shadowing built-in fallback (novatek_ts_fw_builtin.bin)
+ *  - RAM firmware cache for fast, userspace-independent PM resume
+ *  - Balanced IRQ enable/disable & wake tracking
  */
 
 #include <linux/module.h>
@@ -19,6 +28,7 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/bitmap.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/regulator/consumer.h>
@@ -43,11 +53,22 @@
 #define NVT_DEF_SWRST_ADDR      0x03F0FE
 #define NVT_DEF_FAST_RD_ADDR    0x03F310
 
+/* Novatek NT36672C SRAM event-map registers for running-FW verification */
+#define NVT_EVENT_MAP_RESET_COMPLETE  0x021C11
+#define NVT_EVENT_MAP_FWINFO          0x021C78
+
 #define NVT_CHUNK_SIZE          4096
 
-/* Default MT6877 PIO lines for Infinix Zero 5G 2023 */
+/* Stock-safe SPI frequency (8 MHz max to prevent checksum corruption across boards) */
+#define NVT_DEFAULT_SPI_SPEED_HZ 8000000
+#define NVT_MAX_SPI_SPEED_HZ     8000000
+
+/* Fallback MT6877 PIO lines for Infinix Zero 5G 2023 when DT omits them */
 #define NVT_DEFAULT_RESET_GPIO  15
 #define NVT_DEFAULT_IRQ_GPIO    14
+
+/* Built-in fallback firmware (distinct name so /vendor/firmware/novatek_ts_fw.bin wins) */
+#define NVT_BUILTIN_FW_NAME     "novatek_ts_fw_builtin.bin"
 
 struct nvt_ts_data {
 	struct spi_device *spi;
@@ -68,8 +89,14 @@ struct nvt_ts_data {
 	struct pinctrl_state *pin_active;
 	struct pinctrl_state *pin_rst_low;
 	struct pinctrl_state *pin_rst_high;
+	u8 *fw_cache;
+	size_t fw_cache_len;
 	bool fw_loaded;
+	bool boot_fw_preloaded;
+	bool fw_from_userspace;
 	bool double_tap2wake;
+	bool irq_wake_enabled;
+	bool irq_disabled;
 	u64 last_tap_time;
 	int last_tap_x;
 	int last_tap_y;
@@ -81,7 +108,6 @@ struct nvt_ts_data {
 	struct notifier_block fb_notifier;
 };
 
-
 /* Double Tap to Wake (DT2W) sysfs toggle: /sys/android_touch/double_tap2wake */
 static struct kobject *android_touch_kobj;
 static struct nvt_ts_data *g_nvt_ts;
@@ -89,7 +115,7 @@ static struct nvt_ts_data *g_nvt_ts;
 static ssize_t double_tap2wake_show(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
 {
-	bool val = g_nvt_ts ? g_nvt_ts->double_tap2wake : true;
+	bool val = g_nvt_ts ? g_nvt_ts->double_tap2wake : false;
 	return sprintf(buf, "%d\n", val ? 1 : 0);
 }
 
@@ -113,7 +139,7 @@ static struct kobj_attribute double_tap2wake_attr =
 	__ATTR(double_tap2wake, 0664, double_tap2wake_show, double_tap2wake_store);
 
 /*
- * Stock CTP_SPI_READ (0xffffff972828e7d4):
+ * Stock CTP_SPI_READ:
  * Single full-duplex transfer of (len + 1) bytes.
  * tx_buf[0] = buf[0] & 0x7F, tx_buf[1..len] = 0x00.
  * rx_buf receives (len + 1) bytes.
@@ -151,6 +177,30 @@ static int ctp_spi_read(struct nvt_ts_data *ts, u8 *buf, size_t len)
 
 	memcpy(buf + 1, ts->rx_buf + 2, len - 1);
 	return 0;
+}
+
+static int nvt_set_page(struct nvt_ts_data *ts, u32 addr)
+{
+	u8 addr_cmd[3];
+
+	addr_cmd[0] = 0xFF;
+	addr_cmd[1] = (addr >> 15) & 0xFF;
+	addr_cmd[2] = (addr >> 7) & 0xFF;
+
+	return spi_write(ts->spi, addr_cmd, sizeof(addr_cmd));
+}
+
+static int nvt_spi_read_addr(struct nvt_ts_data *ts, u32 addr, u8 *buf, size_t len)
+{
+	int ret;
+
+	ret = nvt_set_page(ts, addr);
+	if (ret < 0)
+		return ret;
+
+	memset(buf, 0, len);
+	buf[0] = addr & 0x7F;
+	return ctp_spi_read(ts, buf, len);
 }
 
 static irqreturn_t nvt_ts_irq_thread(int irq, void *dev_id)
@@ -241,9 +291,9 @@ static irqreturn_t nvt_ts_irq_thread(int irq, void *dev_id)
 			int p = buf[ppos + 5];
 
 			if (x < 0) x = 0;
-			if (x > ts->max_x) x = ts->max_x;
+			if (x > (int)ts->max_x) x = ts->max_x;
 			if (y < 0) y = 0;
-			if (y > ts->max_y) y = ts->max_y;
+			if (y > (int)ts->max_y) y = ts->max_y;
 			if (w <= 0) w = 1;
 			if (w > 100) w = 100;
 			if (p <= 0) p = 1;
@@ -277,7 +327,7 @@ static irqreturn_t nvt_ts_irq_thread(int irq, void *dev_id)
 		}
 	}
 
-	/* Software DT2W gesture recognition on tap release */
+	/* Software DT2W gesture recognition on tap release (when enabled) */
 	if (ts->was_touching && !any_touch && ts->double_tap2wake) {
 		u64 now = ktime_to_ms(ktime_get());
 		if (now - ts->last_tap_time <= 450 && now - ts->last_tap_time >= 40) {
@@ -315,51 +365,76 @@ static irqreturn_t nvt_ts_irq_thread(int irq, void *dev_id)
 
 static int nvt_check_chip_id(struct nvt_ts_data *ts)
 {
-	u8 addr_cmd[3];
 	u8 buf[8];
 	int ret;
 
 	/* 1. Read chip ver trim at 0x01F64E */
-	addr_cmd[0] = 0xFF;
-	addr_cmd[1] = (0x01F64E >> 15) & 0xFF;
-	addr_cmd[2] = (0x01F64E >> 7) & 0xFF;
-	ret = spi_write(ts->spi, addr_cmd, sizeof(addr_cmd));
-	if (ret >= 0) {
-		memset(buf, 0, sizeof(buf));
-		buf[0] = 0x01F64E & 0x7F;
-		ret = ctp_spi_read(ts, buf, 7);
-		if (ret == 0 && buf[1] != 0x00 && buf[1] != 0xFF) {
-			dev_info(&ts->spi->dev, "chip trim at 0x01F64E: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
-				 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
-			return 0;
-		}
+	ret = nvt_spi_read_addr(ts, 0x01F64E, buf, 7);
+	if (ret == 0 && buf[1] != 0x00 && buf[1] != 0xFF) {
+		dev_info(&ts->spi->dev, "chip trim at 0x01F64E: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
+			 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
+		return 0;
 	}
 
 	/* 2. Alternative NT36528 / NT36672 check at 0x03F004 */
-	addr_cmd[0] = 0xFF;
-	addr_cmd[1] = (0x03F004 >> 15) & 0xFF;
-	addr_cmd[2] = (0x03F004 >> 7) & 0xFF;
-	ret = spi_write(ts->spi, addr_cmd, sizeof(addr_cmd));
-	if (ret >= 0) {
-		memset(buf, 0, sizeof(buf));
-		buf[0] = 0x03F004 & 0x7F;
-		ret = ctp_spi_read(ts, buf, 7);
-		if (ret == 0 && buf[1] != 0x00 && buf[1] != 0xFF) {
-			dev_info(&ts->spi->dev, "chip trim at 0x03F004: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
-				 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
-			return 0;
-		}
+	ret = nvt_spi_read_addr(ts, 0x03F004, buf, 7);
+	if (ret == 0 && buf[1] != 0x00 && buf[1] != 0xFF) {
+		dev_info(&ts->spi->dev, "chip trim at 0x03F004: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
+			 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]);
+		return 0;
 	}
 
 	dev_warn(&ts->spi->dev, "chip trim check failed: 0x01F64E and 0x03F004 both invalid\n");
 	return -ENODEV;
 }
 
+/*
+ * Verify actual running firmware in volatile SRAM (NOT just ROM trim ID).
+ * Checks EVENT_MAP_RESET_COMPLETE (0x21C11 == 0xA0..0xAF) and
+ * EVENT_MAP_FWINFO (0x21C78: fw_ver + fw_ver_bar == 0xFF).
+ * Caller must hold ts->lock or ensure exclusive SPI access.
+ */
+static int nvt_check_fw_running(struct nvt_ts_data *ts)
+{
+	u8 rst_buf[3];
+	u8 fw_buf[20];
+	int ret;
+	u8 rst_state, fw_ver, fw_ver_bar;
+
+	ret = nvt_spi_read_addr(ts, NVT_EVENT_MAP_RESET_COMPLETE, rst_buf, 2);
+	if (ret < 0)
+		return ret;
+
+	rst_state = rst_buf[1];
+	if ((rst_state & 0xF0) != 0xA0) {
+		dev_info(&ts->spi->dev, "SRAM FW not running: reset_state=0x%02X\n", rst_state);
+		return -ENODEV;
+	}
+
+	ret = nvt_spi_read_addr(ts, NVT_EVENT_MAP_FWINFO, fw_buf, 18);
+	if (ret < 0)
+		return ret;
+
+	fw_ver = fw_buf[1];
+	fw_ver_bar = fw_buf[2];
+	if (fw_ver == 0x00 || fw_ver == 0xFF || ((u8)(fw_ver + fw_ver_bar) != 0xFF)) {
+		dev_info(&ts->spi->dev, "SRAM FWINFO invalid: ver=0x%02X ver_bar=0x%02X (rst=0x%02X)\n",
+			 fw_ver, fw_ver_bar, rst_state);
+		return -ENODEV;
+	}
+
+	/* Restore event buffer page 0x21C00 for normal touch packet reads */
+	nvt_set_page(ts, NVT_EVENT_MAP_RESET_COMPLETE);
+
+	dev_info(&ts->spi->dev, "SRAM FW verified running: fw_ver=0x%02X (bar=0x%02X), rst=0x%02X\n",
+		 fw_ver, fw_ver_bar, rst_state);
+	return 0;
+}
+
 static int nvt_write_sram(struct nvt_ts_data *ts, const u8 *data, size_t file_offset, u32 sram_addr, size_t length)
 {
 	size_t remaining = length;
 	u8 *xfer_buf;
-	u8 addr_cmd[3];
 	int ret = 0;
 
 	xfer_buf = kmalloc(NVT_CHUNK_SIZE + 1, GFP_KERNEL);
@@ -369,17 +444,12 @@ static int nvt_write_sram(struct nvt_ts_data *ts, const u8 *data, size_t file_of
 	while (remaining > 0) {
 		size_t chunk_len = min_t(size_t, remaining, NVT_CHUNK_SIZE);
 
-		/* 1. Target SRAM address selection */
-		addr_cmd[0] = 0xFF;
-		addr_cmd[1] = (sram_addr >> 15) & 0xFF;
-		addr_cmd[2] = (sram_addr >> 7) & 0xFF;
-		ret = spi_write(ts->spi, addr_cmd, sizeof(addr_cmd));
+		ret = nvt_set_page(ts, sram_addr);
 		if (ret < 0) {
 			dev_err(&ts->spi->dev, "SPI addr_cmd failed at sram_addr 0x%06x: %d\n", sram_addr, ret);
 			break;
 		}
 
-		/* 2. Stream chunk payload */
 		xfer_buf[0] = sram_addr & 0x7F;
 		memcpy(&xfer_buf[1], data + file_offset, chunk_len);
 		ret = spi_write(ts->spi, xfer_buf, chunk_len + 1);
@@ -400,7 +470,6 @@ static int nvt_write_sram(struct nvt_ts_data *ts, const u8 *data, size_t file_of
 
 static int nvt_boot_ic(struct nvt_ts_data *ts)
 {
-	u8 addr_cmd[3];
 	u8 tx[2];
 	u8 rx[2];
 	u8 write_cmd[2];
@@ -408,17 +477,12 @@ static int nvt_boot_ic(struct nvt_ts_data *ts)
 	struct spi_message msg;
 	int ret;
 
-	/* 1. Target SRAM address selection: swrst_n8_addr */
-	addr_cmd[0] = 0xFF;
-	addr_cmd[1] = (ts->swrst_n8_addr >> 15) & 0xFF;
-	addr_cmd[2] = (ts->swrst_n8_addr >> 7) & 0xFF;
-	ret = spi_write(ts->spi, addr_cmd, sizeof(addr_cmd));
+	ret = nvt_set_page(ts, ts->swrst_n8_addr);
 	if (ret < 0) {
 		dev_err(&ts->spi->dev, "SPI addr_cmd failed for swrst 0x%06x: %d\n", ts->swrst_n8_addr, ret);
 		return ret;
 	}
 
-	/* 2. Read register at swrst_n8_addr via 2-byte full-duplex transfer (matches stock 0xc0ef40) */
 	memset(tx, 0, sizeof(tx));
 	memset(rx, 0, sizeof(rx));
 	tx[0] = ts->swrst_n8_addr & 0x7F;
@@ -438,7 +502,6 @@ static int nvt_boot_ic(struct nvt_ts_data *ts)
 		return ret;
 	}
 
-	/* 3. Trigger boot: preserve config bits, set bit 7 (val | 0x80) and write back */
 	write_cmd[0] = ts->swrst_n8_addr & 0x7F;
 	write_cmd[1] = rx[1] | 0x80;
 	ret = spi_write(ts->spi, write_cmd, sizeof(write_cmd));
@@ -447,45 +510,79 @@ static int nvt_boot_ic(struct nvt_ts_data *ts)
 		return ret;
 	}
 
-	/* 4. Wait for boot */
 	msleep(160);
+	/* Restore event-buffer page so IRQ packet reads immediately hit 0x21C00 */
+	nvt_set_page(ts, NVT_EVENT_MAP_RESET_COMPLETE);
+
 	dev_info(&ts->spi->dev, "Touch IC boot triggered (reg 0x%06x: 0x%02x -> 0x%02x), msleep(160) completed\n",
 		 ts->swrst_n8_addr, rx[1], write_cmd[1]);
 	return 0;
 }
 
-static int nvt_load_firmware(struct nvt_ts_data *ts, const struct firmware *fw)
+static int nvt_cache_fw_locked(struct nvt_ts_data *ts, const u8 *data, size_t size, bool from_userspace)
+{
+	u8 *buf;
+
+	if (!data || size < 0x200)
+		return -EINVAL;
+
+	buf = vmalloc(size);
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, data, size);
+	vfree(ts->fw_cache);
+	ts->fw_cache = buf;
+	ts->fw_cache_len = size;
+	ts->fw_from_userspace = from_userspace;
+	return 0;
+}
+
+static int nvt_load_firmware_buf(struct nvt_ts_data *ts, const u8 *data, size_t size)
 {
 	u32 ilm_off, ilm_addr, ilm_len;
 	u32 dlm_off, dlm_addr, dlm_len;
+	bool header_valid;
 	int ret;
 
-	if (!fw || fw->size < 0x18100 + 17791) {
-		dev_err(&ts->spi->dev, "firmware image invalid or truncated (size %zu)\n", fw ? fw->size : 0);
+	if (!data || size < 0x200) {
+		dev_err(&ts->spi->dev, "firmware image invalid or truncated (size %zu)\n", size);
 		return -EINVAL;
 	}
 
-	ilm_off = get_unaligned_le32(fw->data + 0);
-	ilm_addr = get_unaligned_le32(fw->data + 4);
-	ilm_len = get_unaligned_le32(fw->data + 8);
-	dlm_off = get_unaligned_le32(fw->data + 12);
-	dlm_addr = get_unaligned_le32(fw->data + 16);
-	dlm_len = get_unaligned_le32(fw->data + 20);
+	ilm_off  = get_unaligned_le32(data + 0);
+	ilm_addr = get_unaligned_le32(data + 4);
+	ilm_len  = get_unaligned_le32(data + 8);
+	dlm_off  = get_unaligned_le32(data + 12);
+	dlm_addr = get_unaligned_le32(data + 16);
+	dlm_len  = get_unaligned_le32(data + 20);
 
-	/* Sanity check header; fallback to stock layout if invalid */
-	if (ilm_off != 0x100 || ilm_len == 0 || ilm_off + ilm_len > fw->size ||
-	    dlm_off != 0x18100 || dlm_len == 0 || dlm_off + dlm_len > fw->size) {
-		ilm_off = 0x100;
-		ilm_addr = 0x00000000;
-		ilm_len = 73095;
-		dlm_off = 0x18100;
-		dlm_addr = 0x00027140;
-		dlm_len = 17791;
+	/* Generic Novatek .bin header validation across panel batches/variants */
+	header_valid = (ilm_off >= 0x100 && ilm_len > 0 &&
+			(size_t)ilm_off + (size_t)ilm_len <= size &&
+			dlm_off > ilm_off && dlm_len > 0 &&
+			(size_t)dlm_off + (size_t)dlm_len <= size);
+
+	if (!header_valid) {
+		if (size >= 0x18100 + 17791) {
+			dev_warn(&ts->spi->dev,
+				 "non-standard FW header (ilm=0x%x/%u dlm=0x%x/%u size=%zu); using stock fallback layout\n",
+				 ilm_off, ilm_len, dlm_off, dlm_len, size);
+			ilm_off = 0x100;
+			ilm_addr = 0x00000000;
+			ilm_len = 73095;
+			dlm_off = 0x18100;
+			dlm_addr = 0x00027140;
+			dlm_len = 17791;
+		} else {
+			dev_err(&ts->spi->dev, "invalid FW header and size %zu too small for fallback\n", size);
+			return -EINVAL;
+		}
 	}
 
 	dev_info(&ts->spi->dev, "Streaming ILM (offset 0x%x, SRAM 0x%06x, len %u)...\n",
 		 ilm_off, ilm_addr, ilm_len);
-	ret = nvt_write_sram(ts, fw->data, ilm_off, ilm_addr, ilm_len);
+	ret = nvt_write_sram(ts, data, ilm_off, ilm_addr, ilm_len);
 	if (ret) {
 		dev_err(&ts->spi->dev, "Failed to stream ILM: %d\n", ret);
 		return ret;
@@ -493,13 +590,12 @@ static int nvt_load_firmware(struct nvt_ts_data *ts, const struct firmware *fw)
 
 	dev_info(&ts->spi->dev, "Streaming DLM (offset 0x%x, SRAM 0x%06x, len %u)...\n",
 		 dlm_off, dlm_addr, dlm_len);
-	ret = nvt_write_sram(ts, fw->data, dlm_off, dlm_addr, dlm_len);
+	ret = nvt_write_sram(ts, data, dlm_off, dlm_addr, dlm_len);
 	if (ret) {
 		dev_err(&ts->spi->dev, "Failed to stream DLM: %d\n", ret);
 		return ret;
 	}
 
-	/* Trigger boot and wait */
 	ret = nvt_boot_ic(ts);
 	if (ret) {
 		dev_err(&ts->spi->dev, "Failed to boot touch IC: %d\n", ret);
@@ -507,54 +603,9 @@ static int nvt_load_firmware(struct nvt_ts_data *ts, const struct firmware *fw)
 	}
 
 	ts->fw_loaded = true;
+	nvt_check_fw_running(ts);
 	dev_info(&ts->spi->dev, "Novatek touchscreen firmware streamed and IC booted successfully\n");
 	return 0;
-}
-
-static void nvt_ts_mp_callback(const struct firmware *fw, void *context)
-{
-	struct nvt_ts_data *ts = context;
-	int ret;
-
-	if (!fw) {
-		dev_warn(&ts->spi->dev, "no novatek_ts_mp.bin found\n");
-		return;
-	}
-
-	dev_info(&ts->spi->dev, "found firmware novatek_ts_mp.bin (%zu bytes), streaming to SRAM...\n", fw->size);
-	mutex_lock(&ts->lock);
-	ret = nvt_load_firmware(ts, fw);
-	mutex_unlock(&ts->lock);
-	if (ret)
-		dev_err(&ts->spi->dev, "novatek_ts_mp.bin firmware load failed: %d\n", ret);
-	else
-		dev_info(&ts->spi->dev, "novatek_ts_mp.bin loaded and IC booted successfully\n");
-
-	release_firmware(fw);
-}
-
-static void nvt_ts_fw_callback(const struct firmware *fw, void *context)
-{
-	struct nvt_ts_data *ts = context;
-	int ret;
-
-	if (!fw) {
-		dev_info(&ts->spi->dev, "novatek_ts_fw.bin not found; trying novatek_ts_mp.bin\n");
-		request_firmware_nowait(THIS_MODULE, true, "novatek_ts_mp.bin",
-					&ts->spi->dev, GFP_KERNEL, ts, nvt_ts_mp_callback);
-		return;
-	}
-
-	dev_info(&ts->spi->dev, "found firmware novatek_ts_fw.bin (%zu bytes), streaming to SRAM...\n", fw->size);
-	mutex_lock(&ts->lock);
-	ret = nvt_load_firmware(ts, fw);
-	mutex_unlock(&ts->lock);
-	if (ret)
-		dev_err(&ts->spi->dev, "novatek_ts_fw.bin firmware load failed: %d\n", ret);
-	else
-		dev_info(&ts->spi->dev, "novatek_ts_fw.bin loaded and IC booted successfully\n");
-
-	release_firmware(fw);
 }
 
 static void nvt_ts_hw_reset(struct nvt_ts_data *ts)
@@ -577,6 +628,80 @@ static void nvt_ts_hw_reset(struct nvt_ts_data *ts)
 	dev_info(&ts->spi->dev, "hardware reset completed (GPIO %d)\n", ts->reset_gpio);
 }
 
+static void nvt_apply_userspace_fw(struct nvt_ts_data *ts, const struct firmware *fw, const char *name)
+{
+	int ret;
+
+	dev_info(&ts->spi->dev, "found userspace firmware %s (%zu bytes)\n", name, fw->size);
+
+	mutex_lock(&ts->lock);
+	ret = nvt_cache_fw_locked(ts, fw->data, fw->size, true);
+	if (ret) {
+		dev_err(&ts->spi->dev, "failed to cache %s in RAM: %d\n", name, ret);
+		mutex_unlock(&ts->lock);
+		return;
+	}
+
+	/*
+	 * If LK already preloaded running firmware on boot and SRAM is alive,
+	 * keep it running seamlessly without glitching; cached vendor FW will
+	 * be streamed on the next resume. If SRAM was empty or running only the
+	 * temporary built-in fallback, stream the user's vendor FW now.
+	 */
+	if (!ts->suspended && (!ts->boot_fw_preloaded || !ts->fw_loaded || nvt_check_fw_running(ts) != 0)) {
+		dev_info(&ts->spi->dev, "streaming userspace %s to SRAM...\n", name);
+		nvt_ts_hw_reset(ts);
+		ret = nvt_load_firmware_buf(ts, ts->fw_cache, ts->fw_cache_len);
+		if (ret)
+			dev_err(&ts->spi->dev, "%s firmware load failed: %d\n", name, ret);
+	} else {
+		dev_info(&ts->spi->dev, "cached userspace %s in RAM for resume (active SRAM preserved)\n", name);
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static void nvt_ts_mp_callback(const struct firmware *fw, void *context)
+{
+	struct nvt_ts_data *ts = context;
+
+	if (!fw) {
+		dev_info(&ts->spi->dev, "no userspace novatek_ts_mp.bin found; retaining built-in fallback cache\n");
+		return;
+	}
+
+	nvt_apply_userspace_fw(ts, fw, "novatek_ts_mp.bin");
+	release_firmware(fw);
+}
+
+static void nvt_ts_fw01_callback(const struct firmware *fw, void *context)
+{
+	struct nvt_ts_data *ts = context;
+
+	if (!fw) {
+		dev_info(&ts->spi->dev, "novatek_ts_fw_01.bin not found; trying novatek_ts_mp.bin\n");
+		request_firmware_nowait(THIS_MODULE, true, "novatek_ts_mp.bin",
+					&ts->spi->dev, GFP_KERNEL, ts, nvt_ts_mp_callback);
+		return;
+	}
+
+	nvt_apply_userspace_fw(ts, fw, "novatek_ts_fw_01.bin");
+	release_firmware(fw);
+}
+
+static void nvt_ts_fw_callback(const struct firmware *fw, void *context)
+{
+	struct nvt_ts_data *ts = context;
+
+	if (!fw) {
+		dev_info(&ts->spi->dev, "novatek_ts_fw.bin not found; trying novatek_ts_fw_01.bin\n");
+		request_firmware_nowait(THIS_MODULE, true, "novatek_ts_fw_01.bin",
+					&ts->spi->dev, GFP_KERNEL, ts, nvt_ts_fw01_callback);
+		return;
+	}
+
+	nvt_apply_userspace_fw(ts, fw, "novatek_ts_fw.bin");
+	release_firmware(fw);
+}
 
 static int nvt_ts_suspend(struct device *dev)
 {
@@ -605,9 +730,15 @@ static int nvt_ts_suspend(struct device *dev)
 	mutex_unlock(&ts->lock);
 
 	if (ts->double_tap2wake) {
-		enable_irq_wake(ts->irq);
+		if (!ts->irq_wake_enabled && ts->irq > 0) {
+			enable_irq_wake(ts->irq);
+			ts->irq_wake_enabled = true;
+		}
 	} else {
-		disable_irq(ts->irq);
+		if (!ts->irq_disabled && ts->irq > 0) {
+			disable_irq(ts->irq);
+			ts->irq_disabled = true;
+		}
 	}
 
 	return 0;
@@ -624,39 +755,46 @@ static int nvt_ts_resume(struct device *dev)
 
 	dev_info(dev, "Novatek touchscreen resuming...\n");
 
-	if (!ts->double_tap2wake && ts->irq > 0)
-		enable_irq(ts->irq);
+	if (ts->irq_wake_enabled && ts->irq > 0) {
+		disable_irq_wake(ts->irq);
+		ts->irq_wake_enabled = false;
+	}
 
-	/* Check if volatile SRAM firmware survived sleep */
-	ret = nvt_check_chip_id(ts);
+	mutex_lock(&ts->lock);
+
+	/*
+	 * Verify actual running SRAM firmware (NOT ROM trim ID).
+	 * On No-Flash TDDI panels, bias power-down drops volatile SRAM;
+	 * immediately re-stream from RAM cache without touching userspace!
+	 */
+	ret = nvt_check_fw_running(ts);
 	if (ret != 0) {
-		dev_warn(dev, "Touch IC SRAM lost during sleep (ret=%d); performing hw reset and re-streaming firmware\n", ret);
+		dev_info(dev, "Touch IC SRAM firmware absent on resume (ret=%d); resetting and streaming cached FW\n", ret);
 		nvt_ts_hw_reset(ts);
 
-		const struct firmware *fw_builtin = NULL;
-		ret = request_firmware(&fw_builtin, "novatek_ts_fw.bin", dev);
-		if (ret == 0 && fw_builtin) {
-			dev_info(dev, "found novatek_ts_fw.bin (%zu bytes), re-streaming to SRAM...\n", fw_builtin->size);
-			mutex_lock(&ts->lock);
-			ret = nvt_load_firmware(ts, fw_builtin);
-			mutex_unlock(&ts->lock);
+		if (ts->fw_cache && ts->fw_cache_len > 0) {
+			ret = nvt_load_firmware_buf(ts, ts->fw_cache, ts->fw_cache_len);
 			if (ret)
-				dev_err(dev, "resume firmware load failed: %d\n", ret);
+				dev_err(dev, "resume cached firmware load failed: %d\n", ret);
 			else
-				dev_info(dev, "resume novatek_ts_fw.bin reloaded and IC booted successfully\n");
-			release_firmware(fw_builtin);
+				dev_info(dev, "resume firmware reloaded from RAM cache (%s, %zu bytes)\n",
+					 ts->fw_from_userspace ? "vendor" : "builtin", ts->fw_cache_len);
 		} else {
-			dev_err(dev, "failed to load novatek_ts_fw.bin on resume: %d\n", ret);
+			dev_err(dev, "no cached touch firmware available on resume\n");
 		}
 	} else {
 		dev_info(dev, "Novatek touchscreen resumed; SRAM firmware intact\n");
 	}
 
-	mutex_lock(&ts->lock);
 	ts->was_touching = false;
 	ts->last_tap_time = 0;
 	ts->suspended = false;
 	mutex_unlock(&ts->lock);
+
+	if (ts->irq_disabled && ts->irq > 0) {
+		enable_irq(ts->irq);
+		ts->irq_disabled = false;
+	}
 
 	return 0;
 }
@@ -702,6 +840,23 @@ static int nvt_fb_notifier_callback(struct notifier_block *self,
 }
 #endif
 
+static int nvt_get_gpio_prop(struct device_node *np, const char *prop, int *out_gpio)
+{
+	int gpio;
+
+	if (!np)
+		return -ENOENT;
+
+	gpio = of_get_named_gpio(np, prop, 0);
+	if (gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (gpio_is_valid(gpio)) {
+		*out_gpio = gpio;
+		return 0;
+	}
+	return -ENOENT;
+}
+
 static int nvt_ts_spi_probe(struct spi_device *spi)
 {
 	struct device_node *np = spi->dev.of_node;
@@ -719,6 +874,8 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 		return -ENOMEM;
 
 	ts->spi = spi;
+	ts->reset_gpio = -ENOENT;
+	ts->irq_gpio = -ENOENT;
 	mutex_init(&ts->lock);
 
 	ts->tx_buf = devm_kzalloc(&spi->dev, 256, GFP_KERNEL);
@@ -731,39 +888,59 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	ts->swrst_n8_addr = NVT_DEF_SWRST_ADDR;
 	ts->spi_rd_fast_addr = NVT_DEF_FAST_RD_ADDR;
 
-	/* Parse Device Tree properties from spi child node */
+	/* Parse Device Tree properties with strict -EPROBE_DEFER propagation */
 	if (np) {
-		ts->reset_gpio = of_get_named_gpio(np, "novatek,reset-gpio", 0);
-		if (!gpio_is_valid(ts->reset_gpio))
-			ts->reset_gpio = of_get_named_gpio(np, "reset-gpio", 0);
-		if (!gpio_is_valid(ts->reset_gpio))
-			ts->reset_gpio = of_get_named_gpio(np, "reset-gpios", 0);
+		ret = nvt_get_gpio_prop(np, "novatek,reset-gpio", &ts->reset_gpio);
+		if (ret == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (!gpio_is_valid(ts->reset_gpio)) {
+			ret = nvt_get_gpio_prop(np, "reset-gpio", &ts->reset_gpio);
+			if (ret == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+		}
+		if (!gpio_is_valid(ts->reset_gpio)) {
+			ret = nvt_get_gpio_prop(np, "reset-gpios", &ts->reset_gpio);
+			if (ret == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+		}
 
-		ts->irq_gpio = of_get_named_gpio(np, "novatek,irq-gpio", 0);
-		if (!gpio_is_valid(ts->irq_gpio))
-			ts->irq_gpio = of_get_named_gpio(np, "irq-gpio", 0);
-		if (!gpio_is_valid(ts->irq_gpio))
-			ts->irq_gpio = of_get_named_gpio(np, "irq-gpios", 0);
+		ret = nvt_get_gpio_prop(np, "novatek,irq-gpio", &ts->irq_gpio);
+		if (ret == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		if (!gpio_is_valid(ts->irq_gpio)) {
+			ret = nvt_get_gpio_prop(np, "irq-gpio", &ts->irq_gpio);
+			if (ret == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+		}
+		if (!gpio_is_valid(ts->irq_gpio)) {
+			ret = nvt_get_gpio_prop(np, "irq-gpios", &ts->irq_gpio);
+			if (ret == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+		}
 
 		of_property_read_u32(np, "novatek,swrst-n8-addr", &ts->swrst_n8_addr);
 		of_property_read_u32(np, "novatek,spi-rd-fast-addr", &ts->spi_rd_fast_addr);
-	} else {
-		ts->reset_gpio = -1;
-		ts->irq_gpio = -1;
 	}
 
 	/* Check /touch node for overlay properties (mediatek,touch) */
 	np_touch = of_find_node_by_path("/touch");
 	if (np_touch) {
 		u32 res[2];
+
 		pdev_touch = of_find_device_by_node(np_touch);
 		if (pdev_touch)
 			dev_touch = &pdev_touch->dev;
 
-		if (!gpio_is_valid(ts->reset_gpio))
-			ts->reset_gpio = of_get_named_gpio(np_touch, "reset-gpio", 0);
-		if (!gpio_is_valid(ts->irq_gpio))
-			ts->irq_gpio = of_get_named_gpio(np_touch, "irq-gpio", 0);
+		if (!gpio_is_valid(ts->reset_gpio)) {
+			ret = nvt_get_gpio_prop(np_touch, "reset-gpio", &ts->reset_gpio);
+			if (ret == -EPROBE_DEFER)
+				goto err_put_touch;
+		}
+		if (!gpio_is_valid(ts->irq_gpio)) {
+			ret = nvt_get_gpio_prop(np_touch, "irq-gpio", &ts->irq_gpio);
+			if (ret == -EPROBE_DEFER)
+				goto err_put_touch;
+		}
 		if (of_property_read_u32_array(np_touch, "tpd-resolution", res, 2) == 0) {
 			if (res[0] > 0 && res[1] > 0) {
 				ts->max_x = res[0] - 1;
@@ -772,7 +949,7 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 		}
 	}
 
-	/* Fallback to hardware specifications if not specified in DT */
+	/* Fallback to stock MT6877 PIO lines ONLY if DT truly omitted them */
 	if (!gpio_is_valid(ts->reset_gpio))
 		ts->reset_gpio = NVT_DEFAULT_RESET_GPIO;
 	if (!gpio_is_valid(ts->irq_gpio))
@@ -781,13 +958,28 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	dev_info(&spi->dev, "DT config: reset_gpio=%d, irq_gpio=%d, res=%ux%u, swrst=0x%06x, fast_rd=0x%06x\n",
 		 ts->reset_gpio, ts->irq_gpio, ts->max_x, ts->max_y, ts->swrst_n8_addr, ts->spi_rd_fast_addr);
 
-	/* Pinctrl initialization: check /touch platform device first, then spi device */
-	if (dev_touch)
+	/* Pinctrl initialization with -EPROBE_DEFER propagation */
+	if (dev_touch) {
 		ts->pinctrl = devm_pinctrl_get(dev_touch);
-	if (IS_ERR_OR_NULL(ts->pinctrl))
+		if (PTR_ERR(ts->pinctrl) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put_touch;
+		}
+	}
+	if (IS_ERR_OR_NULL(ts->pinctrl)) {
 		ts->pinctrl = devm_pinctrl_get(&spi->dev);
-	if (IS_ERR_OR_NULL(ts->pinctrl) && spi->dev.parent)
+		if (PTR_ERR(ts->pinctrl) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put_touch;
+		}
+	}
+	if (IS_ERR_OR_NULL(ts->pinctrl) && spi->dev.parent) {
 		ts->pinctrl = devm_pinctrl_get(spi->dev.parent);
+		if (PTR_ERR(ts->pinctrl) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put_touch;
+		}
+	}
 
 	if (!IS_ERR_OR_NULL(ts->pinctrl)) {
 		ts->pin_spi_mode = pinctrl_lookup_state(ts->pinctrl, "state_spi_mode");
@@ -818,13 +1010,25 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 
 		ts->pin_rst_low = pinctrl_lookup_state(ts->pinctrl, "state_rst_output0");
 		ts->pin_rst_high = pinctrl_lookup_state(ts->pinctrl, "state_rst_output1");
+	} else {
+		ts->pinctrl = NULL;
 	}
 
-	/* Power management: enable vtouch regulator if present in DT */
-	if (dev_touch)
+	/* Power management: enable vtouch regulator with -EPROBE_DEFER propagation */
+	if (dev_touch) {
 		ts->vtouch = devm_regulator_get_optional(dev_touch, "vtouch");
-	if (IS_ERR_OR_NULL(ts->vtouch))
+		if (PTR_ERR(ts->vtouch) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put_touch;
+		}
+	}
+	if (IS_ERR_OR_NULL(ts->vtouch)) {
 		ts->vtouch = devm_regulator_get_optional(&spi->dev, "vtouch");
+		if (PTR_ERR(ts->vtouch) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_put_touch;
+		}
+	}
 
 	if (!IS_ERR_OR_NULL(ts->vtouch)) {
 		ret = regulator_enable(ts->vtouch);
@@ -833,67 +1037,87 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 		else
 			dev_info(&spi->dev, "vtouch regulator enabled successfully\n");
 		msleep(20);
+	} else {
+		ts->vtouch = NULL;
 	}
 
 	if (gpio_is_valid(ts->reset_gpio)) {
 		ret = devm_gpio_request_one(&spi->dev, ts->reset_gpio, GPIOF_OUT_INIT_HIGH, "nvt_reset_gpio");
+		if (ret == -EPROBE_DEFER)
+			goto err_put_touch;
 		if (ret)
-			dev_warn(&spi->dev, "devm_gpio_request_one failed for reset_gpio: %d\n", ret);
+			dev_warn(&spi->dev, "devm_gpio_request_one failed for reset_gpio %d: %d\n", ts->reset_gpio, ret);
 	}
 
 	if (gpio_is_valid(ts->irq_gpio)) {
 		ret = devm_gpio_request_one(&spi->dev, ts->irq_gpio, GPIOF_IN, "nvt_irq_gpio");
+		if (ret == -EPROBE_DEFER)
+			goto err_put_touch;
 		if (ret)
-			dev_warn(&spi->dev, "devm_gpio_request_one failed for irq_gpio: %d\n", ret);
+			dev_warn(&spi->dev, "devm_gpio_request_one failed for irq_gpio %d: %d\n", ts->irq_gpio, ret);
 	}
 
-	/* Overclock SPI touch transfer clock from 8 MHz to 12 MHz to reduce packet read latency */
-	spi->max_speed_hz = 12000000;
+	/* Honor DT spi-max-frequency capped at stock-safe 8 MHz */
+	if (!spi->max_speed_hz || spi->max_speed_hz > NVT_MAX_SPI_SPEED_HZ)
+		spi->max_speed_hz = NVT_DEFAULT_SPI_SPEED_HZ;
 	spi->mode = SPI_MODE_0;
 	spi->bits_per_word = 8;
 	ret = spi_setup(spi);
 	if (ret < 0) {
 		dev_err(&spi->dev, "spi_setup failed: %d\n", ret);
-		return ret;
+		goto err_put_touch;
+	}
+
+	/* Confirm Novatek IC presence on SPI4 (log trim ID for diagnostics) */
+	nvt_check_chip_id(ts);
+
+	/* Pre-cache built-in fallback firmware in RAM (for recovery / early resume safety) */
+	ret = request_firmware(&fw_builtin, NVT_BUILTIN_FW_NAME, &spi->dev);
+	if (ret == 0 && fw_builtin) {
+		mutex_lock(&ts->lock);
+		nvt_cache_fw_locked(ts, fw_builtin->data, fw_builtin->size, false);
+		mutex_unlock(&ts->lock);
+		release_firmware(fw_builtin);
+		dev_info(&spi->dev, "pre-cached built-in fallback %s (%zu bytes)\n",
+			 NVT_BUILTIN_FW_NAME, ts->fw_cache_len);
 	}
 
 	/*
-	 * Non-destructive boot: Check chip identification first.
-	 * LK/bootloader already preloaded firmware into volatile SRAM on NO-FLASH chip.
-	 * Only perform hardware reset and firmware re-flash if chip identification fails.
+	 * Verify whether LK/bootloader already preloaded RUNNING firmware in SRAM.
+	 * Unlike nvt_check_chip_id() (which reads ROM trim), nvt_check_fw_running()
+	 * verifies EVENT_MAP_RESET_COMPLETE + EVENT_MAP_FWINFO checksum.
 	 */
-	ret = nvt_check_chip_id(ts);
+	mutex_lock(&ts->lock);
+	ret = nvt_check_fw_running(ts);
 	if (ret == 0) {
-		dev_info(&spi->dev, "Touch IC identified; preserving preloaded SRAM firmware from bootloader\n");
+		dev_info(&spi->dev, "Preserving running SRAM firmware preloaded by bootloader\n");
 		ts->fw_loaded = true;
+		ts->boot_fw_preloaded = true;
 	} else {
-		dev_warn(&spi->dev, "Touch IC not identified (ret=%d); performing hw reset and firmware reload\n", ret);
+		dev_info(&spi->dev, "SRAM firmware not active on boot (ret=%d); resetting and streaming fallback\n", ret);
 		nvt_ts_hw_reset(ts);
-
-		/* Attempt synchronous load first (e.g. built-in firmware in vmlinux) */
-		ret = request_firmware(&fw_builtin, "novatek_ts_fw.bin", &spi->dev);
-		if (ret == 0 && fw_builtin) {
-			dev_info(&spi->dev, "found built-in novatek_ts_fw.bin (%zu bytes), streaming to SRAM...\n", fw_builtin->size);
-			mutex_lock(&ts->lock);
-			ret = nvt_load_firmware(ts, fw_builtin);
-			mutex_unlock(&ts->lock);
+		if (ts->fw_cache && ts->fw_cache_len > 0) {
+			ret = nvt_load_firmware_buf(ts, ts->fw_cache, ts->fw_cache_len);
 			if (ret)
-				dev_err(&spi->dev, "built-in firmware load failed: %d\n", ret);
-			else
-				dev_info(&spi->dev, "built-in novatek_ts_fw.bin loaded and IC booted successfully\n");
-			release_firmware(fw_builtin);
-		} else {
-			/* Fallback to asynchronous request via userspace ueventd */
-			dev_info(&spi->dev, "requesting novatek_ts_fw.bin asynchronously...\n");
-			request_firmware_nowait(THIS_MODULE, true, "novatek_ts_fw.bin",
-						&spi->dev, GFP_KERNEL, ts, nvt_ts_fw_callback);
+				dev_err(&spi->dev, "built-in fallback firmware load failed: %d\n", ret);
 		}
 	}
+	mutex_unlock(&ts->lock);
+
+	/*
+	 * Always request user's own /vendor/firmware/novatek_ts_fw.bin asynchronously
+	 * (falls back to novatek_ts_fw_01.bin -> novatek_ts_mp.bin) so every X6815C
+	 * hardware revision gets its native vendor touch firmware cached in RAM.
+	 */
+	request_firmware_nowait(THIS_MODULE, true, "novatek_ts_fw.bin",
+				&spi->dev, GFP_KERNEL, ts, nvt_ts_fw_callback);
 
 	/* Standalone input device named "mtk-tpd" matching exact stock contract */
 	ts->input_dev = devm_input_allocate_device(&spi->dev);
-	if (!ts->input_dev)
-		return -ENOMEM;
+	if (!ts->input_dev) {
+		ret = -ENOMEM;
+		goto err_put_touch;
+	}
 
 	ts->input_dev->name = NVT_TS_NAME;
 	ts->input_dev->id.bustype = BUS_SPI;
@@ -909,13 +1133,13 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	__set_bit(KEY_F14, ts->input_dev->keybit);
 	__set_bit(KEY_WAKEUP, ts->input_dev->keybit);
 
-	input_set_abs_params(ts->input_dev, ABS_X, 0, 1080, 0, 0);
-	input_set_abs_params(ts->input_dev, ABS_Y, 0, 2460, 0, 0);
+	input_set_abs_params(ts->input_dev, ABS_X, 0, ts->max_x + 1, 0, 0);
+	input_set_abs_params(ts->input_dev, ABS_Y, 0, ts->max_y + 1, 0, 0);
 	input_set_abs_params(ts->input_dev, ABS_PRESSURE, 0, 255, 0, 0);
 
-	input_set_abs_params(ts->input_dev, ABS_MT_SLOT, 0, 9, 0, 0);
-	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, 0, 1079, 0, 0);
-	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, 0, 2459, 0, 0);
+	input_set_abs_params(ts->input_dev, ABS_MT_SLOT, 0, NVT_MAX_TOUCH_POINTS - 1, 0, 0);
+	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, 0, ts->max_x, 0, 0);
+	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, 0, ts->max_y, 0, 0);
 	input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 100, 0, 0);
 	input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MINOR, 0, 100, 0, 0);
 	input_set_abs_params(ts->input_dev, ABS_MT_PRESSURE, 0, 1000, 0, 0);
@@ -923,13 +1147,13 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	ret = input_mt_init_slots(ts->input_dev, NVT_MAX_TOUCH_POINTS, INPUT_MT_DIRECT);
 	if (ret) {
 		dev_err(&spi->dev, "input_mt_init_slots failed: %d\n", ret);
-		return ret;
+		goto err_put_touch;
 	}
 
 	ret = input_register_device(ts->input_dev);
 	if (ret) {
 		dev_err(&spi->dev, "input_register_device failed: %d\n", ret);
-		return ret;
+		goto err_put_touch;
 	}
 
 	if (gpio_is_valid(ts->irq_gpio))
@@ -941,7 +1165,8 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 
 	if (ts->irq <= 0) {
 		dev_err(&spi->dev, "Invalid IRQ number: %d\n", ts->irq);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_put_touch;
 	}
 
 	/* Matching hardware INT line: interrupts = <0xE 0x2> -> IRQF_TRIGGER_FALLING | IRQF_ONESHOT */
@@ -950,15 +1175,14 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 					"NVT-ts", ts);
 	if (ret) {
 		dev_err(&spi->dev, "request_threaded_irq failed on %d: %d\n", ts->irq, ret);
-		return ret;
+		goto err_put_touch;
 	}
 
 	spi_set_drvdata(spi, ts);
 
 	g_nvt_ts = ts;
-	ts->double_tap2wake = true;
+	ts->double_tap2wake = false;
 	device_init_wakeup(&spi->dev, true);
-	enable_irq_wake(ts->irq);
 
 	if (!android_touch_kobj) {
 		android_touch_kobj = kobject_create_and_add("android_touch", NULL);
@@ -968,7 +1192,6 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 				dev_warn(&spi->dev, "sysfs_create_file double_tap2wake failed: %d\n", ret);
 		}
 	}
-
 
 #if defined(CONFIG_DRM)
 	ts->mi_disp_notifier.notifier_call = nvt_drm_notifier_callback;
@@ -988,18 +1211,38 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 		dev_info(&spi->dev, "fb_notifier registered successfully\n");
 #endif
 
-	dev_info(&spi->dev, "Novatek NT36xxx SPI touchscreen registered successfully (IRQ %d, SPI 12MHz, DT2W enabled)\n", ts->irq);
+	if (dev_touch)
+		put_device(dev_touch);
+	if (np_touch)
+		of_node_put(np_touch);
+
+	dev_info(&spi->dev, "Novatek NT36xxx SPI touchscreen registered (IRQ %d, SPI %u Hz, DT2W opt-in)\n",
+		 ts->irq, spi->max_speed_hz);
 	return 0;
+
+err_put_touch:
+	if (ts->fw_cache) {
+		vfree(ts->fw_cache);
+		ts->fw_cache = NULL;
+	}
+	if (dev_touch)
+		put_device(dev_touch);
+	if (np_touch)
+		of_node_put(np_touch);
+	return ret;
 }
 
 static const struct of_device_id nvt_ts_spi_of_match[] = {
 	{ .compatible = "novatek,NVT-ts-spi" },
+	{ .compatible = "novatek,NVT-ts" },
+	{ .compatible = "novatek,nt36xxx-spi" },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, nvt_ts_spi_of_match);
 
 static const struct spi_device_id nvt_ts_spi_id[] = {
 	{ "NVT-ts-spi", 0 },
+	{ "NVT-ts", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, nvt_ts_spi_id);
@@ -1018,6 +1261,12 @@ static int nvt_ts_spi_remove(struct spi_device *spi)
 		if (android_touch_kobj) {
 			sysfs_remove_file(android_touch_kobj, &double_tap2wake_attr.attr);
 		}
+		if (ts->fw_cache) {
+			vfree(ts->fw_cache);
+			ts->fw_cache = NULL;
+		}
+		if (g_nvt_ts == ts)
+			g_nvt_ts = NULL;
 	}
 	return 0;
 }

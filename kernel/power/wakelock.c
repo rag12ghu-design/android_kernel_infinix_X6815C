@@ -25,7 +25,7 @@
 #include "power.h"
 
 
-static char g_blocked_wakelocks[256] = "wlan_rx_wake,wlan_ctrl_wake,wlan_wake,netmgr_wl";
+static char g_blocked_wakelocks[256] = "";
 module_param_string(blocked_wakelocks, g_blocked_wakelocks, sizeof(g_blocked_wakelocks), 0644);
 MODULE_PARM_DESC(blocked_wakelocks, "Comma-separated list of wakelocks to block");
 static DEFINE_MUTEX(wakelocks_lock);

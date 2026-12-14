@@ -71,6 +71,8 @@ struct tianma {
 	struct drm_panel panel;
 	struct backlight_device *backlight;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *bias_gpio0;
+	struct gpio_desc *bias_gpio1;
 
 	bool prepared;
 	bool enabled;
@@ -141,40 +143,39 @@ static struct LCD_setting_table lcm_suspend_setting[] = {
 static void tianma_dcs_write(struct tianma *ctx, const void *data, size_t len)
 {
 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
-	ssize_t ret;
-	const u8 *cmd;
+	ssize_t ret = 0;
+	const u8 *cmd = (const u8 *)data;
+	int retry;
 
-	if (ctx->error < 0)
-		return;
-
-	cmd = (const u8 *)data;
-	if (*cmd < 0xB0)
-		ret = mipi_dsi_dcs_write_buffer(dsi, data, len);
-	else
-		ret = mipi_dsi_generic_write(dsi, data, len);
-	if (ret < 0) {
-		dev_err(ctx->dev, "error %zd writing seq: %ph\n", ret, data);
-		ctx->error = ret;
+	for (retry = 0; retry < 3; retry++) {
+		if (*cmd < 0xB0)
+			ret = mipi_dsi_dcs_write_buffer(dsi, data, len);
+		else
+			ret = mipi_dsi_generic_write(dsi, data, len);
+		if (ret >= 0)
+			return;
+		usleep_range(1000, 1500);
 	}
+
+	dev_err(ctx->dev, "error %zd writing seq after 3 retries: %ph\n", ret, data);
+	ctx->error = ret;
 }
 
 static void tianma_panel_init(struct tianma *ctx)
 {
-	struct gpio_desc *reset_gpio;
+	ctx->error = 0;
 
 	/* Reset sequence matching stock kernel (0xffffff97276c758c) */
-	reset_gpio = devm_gpiod_get(ctx->dev, "reset", GPIOD_OUT_HIGH);
-	if (!IS_ERR(reset_gpio)) {
+	if (ctx->reset_gpio) {
 		usleep_range(10 * 1000, 15 * 1000);
-		gpiod_set_value(reset_gpio, 0);
-		udelay(11 * 1000);
-		gpiod_set_value(reset_gpio, 1);
-		udelay(5 * 1000);
-		gpiod_set_value(reset_gpio, 0);
-		udelay(5 * 1000);
-		gpiod_set_value(reset_gpio, 1);
-		udelay(13 * 1000);
-		devm_gpiod_put(ctx->dev, reset_gpio);
+		gpiod_direction_output(ctx->reset_gpio, 0);
+		usleep_range(11 * 1000, 12 * 1000);
+		gpiod_set_value(ctx->reset_gpio, 1);
+		usleep_range(5 * 1000, 6 * 1000);
+		gpiod_set_value(ctx->reset_gpio, 0);
+		usleep_range(5 * 1000, 6 * 1000);
+		gpiod_set_value(ctx->reset_gpio, 1);
+		usleep_range(13 * 1000, 15 * 1000);
 	}
 
 	/* 384 DCS / Generic commands extracted 100% from stock_Image */
@@ -561,7 +562,7 @@ static void tianma_panel_init(struct tianma *ctx)
 	tianma_dcs_write_seq_static(ctx, 0xC0, 0x03);
 	tianma_dcs_write_seq_static(ctx, 0xE9, 0x01);
 	tianma_dcs_write_seq_static(ctx, 0x11, 0x00);
-	msleep(100);
+	msleep(120);
 	tianma_dcs_write_seq_static(ctx, 0x29, 0x00);
 	msleep(20);
 }
@@ -628,7 +629,6 @@ static struct i2c_driver _lcm_i2c_driver = {
 static int tianma_unprepare(struct drm_panel *panel)
 {
 	struct tianma *ctx = panel_to_tianma(panel);
-	struct gpio_desc *bias_gpio;
 
 	if (!ctx->prepared)
 		return 0;
@@ -641,20 +641,14 @@ static int tianma_unprepare(struct drm_panel *panel)
 	tianma_dcs_write_seq_static(ctx, 0x10, 0x00);
 	msleep(120);
 
-	/* Pull Bias 1 (EN_N, GPIO 108) LOW */
-	bias_gpio = devm_gpiod_get_index(ctx->dev, "bias", 1, GPIOD_OUT_HIGH);
-	if (!IS_ERR(bias_gpio)) {
-		gpiod_set_value(bias_gpio, 0);
-		devm_gpiod_put(ctx->dev, bias_gpio);
-	}
-	usleep_range(2000, 2001);
+	/* Pull Bias 1 (EN_N) LOW */
+	if (ctx->bias_gpio1)
+		gpiod_direction_output(ctx->bias_gpio1, 0);
+	usleep_range(2000, 2500);
 
-	/* Pull Bias 0 (EN_P, GPIO 107) LOW */
-	bias_gpio = devm_gpiod_get_index(ctx->dev, "bias", 0, GPIOD_OUT_HIGH);
-	if (!IS_ERR(bias_gpio)) {
-		gpiod_set_value(bias_gpio, 0);
-		devm_gpiod_put(ctx->dev, bias_gpio);
-	}
+	/* Pull Bias 0 (EN_P) LOW */
+	if (ctx->bias_gpio0)
+		gpiod_direction_output(ctx->bias_gpio0, 0);
 
 	lcm_unprepare_time = jiffies_to_msecs(jiffies);
 	ctx->error = 0;
@@ -667,7 +661,6 @@ static int tianma_unprepare(struct drm_panel *panel)
 static int tianma_prepare(struct drm_panel *panel)
 {
 	struct tianma *ctx = panel_to_tianma(panel);
-	struct gpio_desc *bias_gpio;
 	unsigned long now, delta;
 	int ret;
 
@@ -678,28 +671,17 @@ static int tianma_prepare(struct drm_panel *panel)
 	/* Guard time: ensure at least 30ms between unprepare and prepare */
 	now = jiffies_to_msecs(jiffies);
 	delta = now - lcm_unprepare_time;
-	if (delta < 30) {
-		unsigned long rem = 30 - delta;
-		while (rem > 0) {
-			udelay(1000);
-			rem--;
-		}
-	}
+	if (delta < 30)
+		msleep(30 - delta);
 
-	/* Pull Bias 0 (EN_P, GPIO 107) HIGH */
-	bias_gpio = devm_gpiod_get_index(ctx->dev, "bias", 0, GPIOD_OUT_HIGH);
-	if (!IS_ERR(bias_gpio)) {
-		gpiod_set_value(bias_gpio, 1);
-		devm_gpiod_put(ctx->dev, bias_gpio);
-	}
-	usleep_range(2000, 2001);
+	/* Pull Bias 0 (EN_P) HIGH */
+	if (ctx->bias_gpio0)
+		gpiod_direction_output(ctx->bias_gpio0, 1);
+	usleep_range(2000, 2500);
 
-	/* Pull Bias 1 (EN_N, GPIO 108) HIGH */
-	bias_gpio = devm_gpiod_get_index(ctx->dev, "bias", 1, GPIOD_OUT_HIGH);
-	if (!IS_ERR(bias_gpio)) {
-		gpiod_set_value(bias_gpio, 1);
-		devm_gpiod_put(ctx->dev, bias_gpio);
-	}
+	/* Pull Bias 1 (EN_N) HIGH */
+	if (ctx->bias_gpio1)
+		gpiod_direction_output(ctx->bias_gpio1, 1);
 
 	/* Send RT4801 / SGM3804 I2C Bias Initialization (matching stock_Image 0xffffff97276c7264) */
 	if (_lcm_i2c_client) {
@@ -733,13 +715,16 @@ static int tianma_prepare(struct drm_panel *panel)
 		}
 	}
 
-
 	/* Full panel re-initialization matching stock kernel (0xffffff97276c7564) */
 	tianma_panel_init(ctx);
 	ret = ctx->error;
 
-	if (ret < 0)
+	if (ret < 0) {
+		ctx->prepared = true;
 		tianma_unprepare(panel);
+		pr_err("%s failed with ret=%d\n", __func__, ret);
+		return ret;
+	}
 
 	ctx->prepared = true;
 
@@ -748,7 +733,7 @@ static int tianma_prepare(struct drm_panel *panel)
 #endif
 
 	pr_info("%s End\n", __func__);
-	return ret;
+	return 0;
 }
 
 static int tianma_enable(struct drm_panel *panel)
@@ -757,6 +742,9 @@ static int tianma_enable(struct drm_panel *panel)
 
 	if (ctx->enabled)
 		return 0;
+
+	/* Allow DSI HS video stream to stabilize before enabling backlight */
+	msleep(35);
 
 	if (ctx->backlight) {
 		ctx->backlight->props.power = FB_BLANK_UNBLANK;
@@ -867,8 +855,8 @@ static struct mtk_panel_params ext_params = {
 		.switch_en = 0,
 		.vact_timing_fps = MODE_0_FPS,
 	},
-	.lfr_enable = 0,
-	.lfr_minimum_fps = MODE_0_FPS,
+	.lfr_enable = 1,
+	.lfr_minimum_fps = 60,
 	.data_rate = DATA_RATE,
 };
 
@@ -927,8 +915,8 @@ static struct mtk_panel_params ext_params_90hz = {
 		.switch_en = 0,
 		.vact_timing_fps = MODE_1_FPS,
 	},
-	.lfr_enable = 0,
-	.lfr_minimum_fps = MODE_0_FPS,
+	.lfr_enable = 1,
+	.lfr_minimum_fps = 60,
 	.data_rate = DATA_RATE,
 };
 
@@ -986,8 +974,8 @@ static struct mtk_panel_params ext_params_60hz = {
 		.switch_en = 0,
 		.vact_timing_fps = MODE_2_FPS,
 	},
-	.lfr_enable = 0,
-	.lfr_minimum_fps = MODE_0_FPS,
+	.lfr_enable = 1,
+	.lfr_minimum_fps = 60,
 	.data_rate = DATA_RATE,
 };
 
@@ -1031,7 +1019,6 @@ static int mtk_panel_ext_param_set(struct drm_panel *panel,
 static int panel_ext_reset(struct drm_panel *panel, int on)
 {
 	struct tianma *ctx;
-	struct gpio_desc *reset;
 
 	if (!panel)
 		return -EINVAL;
@@ -1040,11 +1027,8 @@ static int panel_ext_reset(struct drm_panel *panel, int on)
 	if (!ctx || !ctx->dev)
 		return -EINVAL;
 
-	reset = devm_gpiod_get(ctx->dev, "reset", GPIOD_OUT_HIGH);
-	if (!IS_ERR(reset)) {
-		gpiod_set_value(reset, 1);
-		devm_gpiod_put(ctx->dev, reset);
-	}
+	if (ctx->reset_gpio)
+		gpiod_direction_output(ctx->reset_gpio, !!on);
 
 	return 0;
 }
@@ -1191,13 +1175,29 @@ static int tianma_probe(struct mipi_dsi_device *dsi)
 			return -EPROBE_DEFER;
 	}
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio)) {
-		dev_err(dev, "cannot get reset-gpios %ld\n",
-			PTR_ERR(ctx->reset_gpio));
-		return PTR_ERR(ctx->reset_gpio);
+		ret = PTR_ERR(ctx->reset_gpio);
+		if (ret != -EPROBE_DEFER)
+			dev_err(dev, "cannot get reset-gpios %d\n", ret);
+		return ret;
 	}
-	devm_gpiod_put(dev, ctx->reset_gpio);
+
+	ctx->bias_gpio0 = devm_gpiod_get_index_optional(dev, "bias", 0, GPIOD_ASIS);
+	if (IS_ERR(ctx->bias_gpio0)) {
+		ret = PTR_ERR(ctx->bias_gpio0);
+		if (ret != -EPROBE_DEFER)
+			dev_err(dev, "cannot get bias-gpios[0] %d\n", ret);
+		return ret;
+	}
+
+	ctx->bias_gpio1 = devm_gpiod_get_index_optional(dev, "bias", 1, GPIOD_ASIS);
+	if (IS_ERR(ctx->bias_gpio1)) {
+		ret = PTR_ERR(ctx->bias_gpio1);
+		if (ret != -EPROBE_DEFER)
+			dev_err(dev, "cannot get bias-gpios[1] %d\n", ret);
+		return ret;
+	}
 
 	ctx->prepared = true;
 	ctx->enabled = true;
@@ -1241,6 +1241,9 @@ static const struct of_device_id tianma_of_match[] = {
 	},
 	{
 		.compatible = "nt36672c,fhdp,dsi,vdo,tm,tm,120hz,x6815c",
+	},
+	{
+		.compatible = "nt36672c-fhdp-dsi-vdo-tm-tm-120hz-x6815c",
 	},
 	{} };
 

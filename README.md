@@ -2,9 +2,11 @@
 
 Comprehensive, production-ready, and device-tested Linux 4.19.191+ kernel source port for the **Infinix Zero 5G 2023** (`CY-X6815C-H777` / MediaTek Dimensity 920 MT6877). Grounded on authentic Slot B factory firmware references, deep binary disassembly via Hex-Rays IDA Pro / REA, and verified live on hardware running **Android 15 HyperOS** (`Redmi/pearl/pearl:15/AP3A.240905.015.A2/OS3.0.2.0.VNQMIDC`).
 
-> **Device-Tested • Flash-Safe • Production Ready (Build #43)**
+> **Device-Tested • Universal Cross-Device • Production Ready (Build #53 Universal — `4.19.191+`)**
 >
-> This repository contains full source implementations for the display, touchscreen, power management, camera sensors, and verified boot pipeline matching Infinix X6815C hardware.
+> This repository contains full source implementations for the display, touchscreen, power management, camera sensors, in-tree KernelSU v0.9.5, and native-DTB-preserving AnyKernel3 universal installer for Infinix Zero 5G 2023 (`X6815C` / MT6877).
+>
+> **Build #53 Universal Highlights**: Stock 8 MHz SPI touch clock, userspace `/vendor/firmware/` priority (`novatek_ts_fw_builtin.bin` fallback), real SRAM running-FW check + RAM resume cache, strict `-EPROBE_DEFER` propagation, stock Tianma LFR (60/90/120 Hz) + 3-retry DSI writes, stock Cortex-A78 OPP voltages, safe opt-in `dyn_fsync`/wakelock defaults, and AnyKernel3 `Image.gz`-only flashing (native DTB/DTBO preserved). See [`x6815c-port/RELEASE_NOTES.md`](x6815c-port/RELEASE_NOTES.md) for full details and SHA-256 checksums.
 
 ---
 

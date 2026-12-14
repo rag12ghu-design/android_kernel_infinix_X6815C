@@ -21,7 +21,7 @@
 #include <linux/kobject.h>
 #include <linux/moduleparam.h>
 
-static bool dyn_fsync_active = true;
+static bool dyn_fsync_active = false;
 module_param(dyn_fsync_active, bool, 0644);
 MODULE_PARM_DESC(dyn_fsync_active, "Dynamic fsync active (1 = enabled, 0 = disabled)");
 
